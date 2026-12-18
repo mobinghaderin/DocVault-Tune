@@ -1,28 +1,33 @@
 name: Live fine-tune, eval and serving (CPU)
 
-# The whole pipeline on a CPU-only GitHub runner, no GPU and no API keys:
-#   prepare  SQuAD v2 -> DocVault-shaped training data and a held-out SQuAD eval set
-#   train    LoRA and QLoRA on Qwen2.5-0.5B-Instruct (parallel jobs)
-#   eval     base 0.5B, base 0.5B few-shot, base 1.5B, LoRA, QLoRA, LoRA int8, LoRA nf4
-#   serve    vLLM (CPU build) vs a naive transformers server: eval parity, then a load test
-#   report   one Markdown report, exported to the log as a base64 tarball
+# The whole pipeline on CPU-only GitHub runners, no GPU and no API keys:
+#   prepare     SQuAD v2 -> DocVault-shaped SFT data, DPO pairs, GRPO prompts, SQuAD eval set
+#   train       LoRA and QLoRA SFT on Qwen2.5-0.5B-Instruct (parallel jobs)
+#   align       DPO and GRPO (TRL) on top of the LoRA SFT model, then eval
+#   eval-base   base 0.5B, base 0.5B few-shot, base 1.5B
+#   eval-tuned  LoRA, QLoRA, LoRA int8, LoRA nf4
+#   serve       vLLM (CPU build) vs a naive transformers server: parity, load test, prefill
+#   extras      KV cache sizing, semantic cache trap
+#   report      one Markdown report, exported to the log as a base64 tarball
 
 on:
   workflow_dispatch:
     inputs:
       n_train:
-        description: "Training examples"
+        description: "SFT training examples"
         default: "1000"
       n_eval:
         description: "SQuAD dev eval cases"
         default: "200"
       max_steps:
-        description: "Optimizer steps (-1 = one full epoch)"
+        description: "SFT optimizer steps (-1 = one full epoch)"
         default: "-1"
+      align_steps:
+        description: "GRPO optimizer steps (DPO runs one epoch)"
+        default: "60"
 
 env:
   BASE_MODEL: Qwen/Qwen2.5-0.5B-Instruct
-  BIG_MODEL: Qwen/Qwen2.5-1.5B-Instruct
   VLLM_IMAGE: vllm/vllm-openai-cpu:v0.35.0-x86_64
   # AWS c7i.xlarge (4 vCPU) on-demand, us-east-1: the price used for $ per token.
   USD_PER_HOUR: "0.1785"
@@ -39,9 +44,11 @@ jobs:
       - run: uv run docvault-tune env --out runs/env.json && lscpu
       - run: >
           uv run docvault-tune prepare --out-dir data/squad
-          --n-train ${{ inputs.n_train }} --n-eval ${{ inputs.n_eval }}
-      - name: One training example, as the model sees it
-        run: head -n 1 data/squad/train.jsonl | python3 -m json.tool | head -n 40
+          --n-train ${{ inputs.n_train }} --n-eval ${{ inputs.n_eval }} --n-align 300
+      - name: One training example and one preference pair, as the model sees them
+        run: |
+          head -n 1 data/squad/train.jsonl | python3 -m json.tool | head -n 40
+          head -n 1 data/squad/dpo.jsonl | python3 -c "import json,sys; r=json.loads(sys.stdin.read()); print(r['failure']); print('chosen:', r['chosen']); print('rejected:', r['rejected'])"
       - uses: actions/upload-artifact@v4
         with:
           name: data
@@ -70,11 +77,58 @@ jobs:
           --out runs/train/${{ matrix.method }} --method ${{ matrix.method }}
           --max-steps ${{ inputs.max_steps }} --r 16 --alpha 32 --lr 2e-4 --grad-accum 8
           --max-len 1024
+      - run: rm -rf runs/train/${{ matrix.method }}/checkpoints
       - uses: actions/upload-artifact@v4
         with:
           name: train-${{ matrix.method }}
           path: runs/train/${{ matrix.method }}/
-          include-hidden-files: true
+
+  align:
+    needs: train
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - method: dpo
+            steps: "-1"
+            args: "--data data/squad/dpo.jsonl --lr 2e-5 --beta 0.1 --grad-accum 8"
+          - method: grpo
+            steps: ${{ inputs.align_steps }}
+            args: >-
+              --data data/squad/align-cases.jsonl --lr 2e-5 --beta 0.0 --batch-size 4
+              --grad-accum 1 --num-generations 4 --max-completion 96 --logging-steps 2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - uses: actions/download-artifact@v4
+        with: { name: data }
+      - uses: actions/download-artifact@v4
+        with: { name: train-lora, path: runs/train/lora }
+      - name: Merge the LoRA SFT adapter (the starting point and the DPO reference)
+        run: >
+          uv run docvault-tune merge --model "$BASE_MODEL" --dtype auto
+          --adapter runs/train/lora/adapter --out sft
+      - name: ${{ matrix.method }} with TRL
+        run: >
+          uv run docvault-tune align --method ${{ matrix.method }} --model sft
+          --out runs/align/${{ matrix.method }}
+          --max-steps ${{ matrix.steps }} ${{ matrix.args }}
+      - name: Merge and eval
+        run: |
+          uv run docvault-tune merge --model sft --dtype auto \
+            --adapter runs/align/${{ matrix.method }}/adapter --out aligned
+          for ds in docvault:data/eval/docvault.jsonl squad:data/squad/squad-dev.jsonl; do
+            uv run docvault-tune eval --name lora-${{ matrix.method }} --model aligned \
+              --dataset "${ds#*:}" --out "runs/eval/lora-${{ matrix.method }}/${ds%%:*}" -v
+          done
+          rm -rf runs/align/${{ matrix.method }}/checkpoints runs/train
+      - uses: actions/upload-artifact@v4
+        with:
+          name: align-${{ matrix.method }}
+          path: runs/
 
   eval-base:
     needs: prepare
@@ -99,10 +153,11 @@ jobs:
             uv run docvault-tune eval --name ${{ matrix.system }} --model "${{ matrix.model }}" \
               --dataset "${ds#*:}" --out "runs/eval/${{ matrix.system }}/${ds%%:*}" ${{ matrix.extra }} -v
           done
+          rm -f runs/env.json
       - uses: actions/upload-artifact@v4
         with:
           name: eval-${{ matrix.system }}
-          path: runs/eval/
+          path: runs/
 
   eval-tuned:
     needs: train
@@ -123,13 +178,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: data }
       - uses: actions/download-artifact@v4
-        with: { name: "train-${{ matrix.method }}", path: "runs/train/${{ matrix.method }}" }
+        with: { name: "train-${{ matrix.method }}", path: "train" }
       - name: Merge the adapter into the base model
         run: >
           uv run docvault-tune merge --model "$BASE_MODEL" --dtype auto
-          --adapter runs/train/${{ matrix.method }}/adapter --out merged
+          --adapter train/adapter --out merged
       - name: Eval ${{ matrix.system }}
         run: |
+          rm -f runs/env.json
           for ds in docvault:data/eval/docvault.jsonl squad:data/squad/squad-dev.jsonl; do
             uv run docvault-tune eval --name ${{ matrix.system }} --model merged \
               --quant ${{ matrix.quant }} --dataset "${ds#*:}" \
@@ -138,12 +194,12 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: eval-${{ matrix.system }}
-          path: runs/eval/
+          path: runs/
 
   serve:
     needs: train
     runs-on: ubuntu-latest
-    timeout-minutes: 200
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -151,14 +207,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with: { name: data }
       - uses: actions/download-artifact@v4
-        with: { name: train-lora, path: runs/train/lora }
+        with: { name: train-lora, path: train }
       - name: Merge LoRA into a standalone model directory
         run: |
+          rm -f runs/env.json
           DTYPE=$(uv run python -c "from docvault_tune.models import pick_dtype, dtype_name; print(dtype_name(pick_dtype()))")
           echo "DTYPE=$DTYPE" >> "$GITHUB_ENV"
-          uv run docvault-tune merge --model "$BASE_MODEL" --adapter runs/train/lora/adapter \
+          uv run docvault-tune merge --model "$BASE_MODEL" --adapter train/adapter \
             --out merged --dtype "$DTYPE"
-          ls -la merged
       - run: lscpu | head -n 20
       - name: Start vLLM (CPU build)
         id: vllm
@@ -168,21 +224,29 @@ jobs:
         if: steps.vllm.outcome == 'success'
         run: |
           for ds in docvault:data/eval/docvault.jsonl squad:data/squad/squad-dev.jsonl; do
-            uv run docvault-tune eval --backend openai --url http://127.0.0.1:8000 \
+            uv run docvault-tune eval --backend openai --url http://127.0.0.1:8000/v1 \
               --model docvault-tune --name lora-vllm --dataset "${ds#*:}" \
               --out "runs/eval/lora-vllm/${ds%%:*}"
           done
       - name: Load test vLLM (default thread binding)
         if: steps.vllm.outcome == 'success'
         run: >
-          uv run docvault-tune bench --url http://127.0.0.1:8000 --model docvault-tune
+          uv run docvault-tune bench --url http://127.0.0.1:8000/v1 --model docvault-tune
           --name vllm --server "vLLM, default CPU binding" --concurrency 1,2,4,8,16
           --requests-per-worker 4 --min-requests 12 --max-tokens 128
           --usd-per-hour "$USD_PER_HOUR" --out runs/bench/vllm.json
-      - name: vLLM logs
+      - name: Prefill vs decode on vLLM
+        if: steps.vllm.outcome == 'success'
+        run: >
+          uv run docvault-tune prefill --url http://127.0.0.1:8000/v1 --model docvault-tune
+          --name "vLLM" --lengths 128,256,512,1024,2048,3072 --out runs/prefill/vllm.json
+      - name: vLLM logs and KV cache size
         if: always()
         run: |
           docker logs vllm 2>&1 | grep -vE "GET /health|POST /v1" | head -n 150 || true
+          TOKENS=$(docker logs vllm 2>&1 | grep -oP 'KV cache size: \K[0-9,]+' | head -n1 | tr -d ,)
+          VDTYPE=$([ "$DTYPE" = bf16 ] && echo bfloat16 || echo float32)
+          [ -n "$TOKENS" ] && echo "{\"tokens\": $TOKENS, \"gib\": 4, \"dtype\": \"$VDTYPE\"}" > runs/vllm-kv.json || true
           docker rm -f vllm || true
       - name: Start vLLM with OpenMP bound to all 4 vCPUs
         id: vllm_all
@@ -191,32 +255,50 @@ jobs:
       - name: Load test vLLM (all vCPUs)
         if: steps.vllm_all.outcome == 'success'
         run: >
-          uv run docvault-tune bench --url http://127.0.0.1:8000 --model docvault-tune
+          uv run docvault-tune bench --url http://127.0.0.1:8000/v1 --model docvault-tune
           --name vllm-all-vcpus --server "vLLM, OpenMP on all 4 vCPUs" --concurrency 1,2,4,8,16
           --requests-per-worker 4 --min-requests 12 --max-tokens 128
           --usd-per-hour "$USD_PER_HOUR" --out runs/bench/vllm-all-vcpus.json
       - name: vLLM logs (all vCPUs)
         if: always()
         run: |
-          docker logs vllm 2>&1 | grep -iE "omp|thread|bind|cpu" | head -n 40 || true
+          docker logs vllm 2>&1 | grep -iE "omp|thread|bind" | head -n 40 || true
           docker rm -f vllm || true
       - name: Load test the naive transformers server
         run: |
           uv run docvault-tune serve-hf --model merged --port 8001 &
           timeout 600 bash -c 'until curl -sf http://127.0.0.1:8001/health; do sleep 3; done'
-          uv run docvault-tune bench --url http://127.0.0.1:8001 --model docvault-tune \
+          uv run docvault-tune bench --url http://127.0.0.1:8001/v1 --model docvault-tune \
             --name naive-transformers --server "transformers generate(), one request at a time" \
             --concurrency 1,2,4,8 --requests-per-worker 2 --min-requests 8 --max-tokens 128 \
             --usd-per-hour "$USD_PER_HOUR" --out runs/bench/naive-transformers.json
+          uv run docvault-tune prefill --url http://127.0.0.1:8001/v1 --model docvault-tune \
+            --name "transformers" --lengths 128,256,512,1024,2048,3072 \
+            --out runs/prefill/transformers.json
       - uses: actions/upload-artifact@v4
         with:
           name: serve
-          path: |
-            runs/bench
-            runs/eval
+          path: runs/
+
+  extras:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --locked
+      - name: KV cache bytes per token (from each model's config)
+        run: uv run docvault-tune kv --out runs/kv.json
+      - name: Semantic cache trap
+        run: uv run docvault-tune cache-trap --out runs/cache-trap.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: extras
+          path: runs/
 
   report:
-    needs: [prepare, train, eval-base, eval-tuned, serve]
+    needs: [prepare, train, align, eval-base, eval-tuned, serve, extras]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -227,17 +309,18 @@ jobs:
         with: { path: artifacts }
       - name: Assemble runs/
         run: |
-          mkdir -p runs/train runs/eval runs/bench
+          mkdir -p runs/train
           cp artifacts/data/runs/env.json runs/ || true
+          cp artifacts/data/data/squad/stats.json runs/data-stats.json 2>/dev/null || true
           for m in lora qlora; do
-            [ -d "artifacts/train-$m" ] && mkdir -p "runs/train/$m" && \
-              cp "artifacts/train-$m/train_metrics.json" "runs/train/$m/" || true
+            if [ -f "artifacts/train-$m/train_metrics.json" ]; then
+              mkdir -p "runs/train/$m" && cp "artifacts/train-$m/train_metrics.json" "runs/train/$m/"
+            fi
           done
-          for d in artifacts/eval-*; do cp -r "$d/." runs/eval/; done
-          [ -d artifacts/serve/eval ] && cp -r artifacts/serve/eval/. runs/eval/ || true
-          [ -d artifacts/serve/bench ] && cp artifacts/serve/bench/*.json runs/bench/ || true
-          cp artifacts/serve/*.json runs/bench/ 2>/dev/null || true
-          cp artifacts/data/data/squad/stats.json runs/ 2>/dev/null || true
+          for d in artifacts/eval-* artifacts/align-* artifacts/serve artifacts/extras; do
+            [ -d "$d" ] && cp -r "$d/." runs/
+          done
+          find runs -name adapter -type d -prune -exec rm -rf {} +
           find runs -type f | sort
       - name: Report
         run: |
@@ -250,7 +333,7 @@ jobs:
           find runs/eval -name records.jsonl | while read f; do
             sys=$(basename "$(dirname "$(dirname "$f")")"); ds=$(basename "$(dirname "$f")")
             cp "$f" "live/records/$sys.$ds.jsonl"; done
-          cp runs/stats.json live/data-stats.json 2>/dev/null || true
+          cp runs/data-stats.json live/ 2>/dev/null || true
           echo "----- BEGIN LIVE RESULTS -----"
           tar czf - live | base64 -w 0
           echo

@@ -96,7 +96,7 @@ async def one_request(
     pieces = 0
     usage: dict[str, int] = {}
     try:
-        async with client.stream("POST", "/v1/chat/completions", json=body) as r:
+        async with client.stream("POST", "/chat/completions", json=body) as r:
             r.raise_for_status()
             async for line in r.aiter_lines():
                 if not line.startswith("data: "):
@@ -192,12 +192,15 @@ async def bench(
     usd_per_hour: float | None = None,
     request_timeout: float = 1800,
     log=print,
+    headers: dict[str, str] | None = None,
 ) -> BenchResult:
     prompts = [build_messages(c.question, c.sources) for c in cases]
     result = BenchResult(
         name=name, url=url, model=model, max_tokens=max_tokens, usd_per_hour=usd_per_hour
     )
-    async with httpx.AsyncClient(base_url=url.rstrip("/"), timeout=request_timeout) as client:
+    async with httpx.AsyncClient(
+        base_url=url.rstrip("/"), timeout=request_timeout, headers=headers
+    ) as client:
         await one_request(client, model, prompts[0], 8)  # warm-up: load, compile, caches
         for c in concurrency:
             n = max(min_requests, c * requests_per_worker)
@@ -211,3 +214,70 @@ async def bench(
                 f"err={level.errors}"
             )
     return result
+
+
+# --- Prefill vs decode ---------------------------------------------------------------------
+#
+# Prefill processes the whole prompt in one forward pass: it is compute-bound and its cost
+# grows with prompt length, which shows up as time to first token. Decode then produces
+# one token per forward pass and re-reads all the weights and the KV cache each time: it is
+# memory-bandwidth-bound, so time per output token barely depends on prompt length but
+# the batch can share each weight read. The sweep below holds concurrency at 1 and grows
+# the prompt, so TTFT should rise roughly linearly while TPOT stays nearly flat.
+
+FILLER = (
+    "Employees receive paid leave according to the policy in force on the first day of the "
+    "calendar year, and managers approve requests in the HR portal. "
+)
+
+
+def filler_prompt(approx_tokens: int) -> list[dict[str, str]]:
+    words = FILLER.split()
+    n = max(1, int(approx_tokens * 0.75))  # ~0.75 English words per token
+    text = " ".join(words[i % len(words)] for i in range(n))
+    return [{"role": "user", "content": f"{text}\n\nIn one sentence, what is this text about?"}]
+
+
+@dataclass(slots=True)
+class PrefillPoint:
+    target_tokens: int
+    prompt_tokens: float
+    ttft_s: float
+    prefill_tok_per_s: float
+    tpot_ms: float
+
+
+async def prefill_sweep(
+    url: str,
+    model: str,
+    lengths: list[int],
+    *,
+    repeats: int = 3,
+    max_tokens: int = 32,
+    headers: dict[str, str] | None = None,
+    log=print,
+) -> list[PrefillPoint]:
+    points = []
+    async with httpx.AsyncClient(base_url=url.rstrip("/"), timeout=1800, headers=headers) as c:
+        await one_request(c, model, filler_prompt(64), 4)
+        for n in lengths:
+            rs = [await one_request(c, model, filler_prompt(n), max_tokens) for _ in range(repeats)]
+            ok = [r for r in rs if r.ok]
+            if not ok:
+                continue
+            ttft = statistics.median(r.ttft for r in ok)
+            prompt = statistics.fmean(r.input_tokens for r in ok)
+            tpots = [t for r in ok if (t := r.tpot) is not None]
+            p = PrefillPoint(
+                n,
+                prompt,
+                ttft,
+                prompt / ttft if ttft else 0.0,
+                1000 * statistics.median(tpots) if tpots else 0.0,
+            )
+            points.append(p)
+            log(
+                f"prefill {p.prompt_tokens:6.0f} tok: ttft {p.ttft_s:.2f}s "
+                f"({p.prefill_tok_per_s:.0f} tok/s), tpot {p.tpot_ms:.0f} ms"
+            )
+    return points

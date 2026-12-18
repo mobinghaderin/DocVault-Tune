@@ -25,8 +25,17 @@ ORDER = [
     "qlora",
     "lora-int8",
     "lora-nf4",
+    "lora-dpo",
+    "lora-grpo",
     "lora-vllm",
 ]
+
+# API list prices in USD per million tokens (input, output), December 2026. Claude models
+# cost the same on Azure AI Foundry as on Anthropic's API.
+API_PRICES = {
+    "Claude Haiku 5.5": (0.10, 0.50),
+    "Claude Sonnet 5.5": (2.00, 10.00),
+}
 DATASETS = {
     "docvault": "DocVault golden set (held-out domain)",
     "squad": "SQuAD v2 dev (held-out articles)",
@@ -43,7 +52,17 @@ def _sort_key(name: str) -> tuple[int, str]:
 
 
 def collect(runs: Path) -> dict[str, Any]:
-    data: dict[str, Any] = {"env": {}, "train": {}, "eval": {}, "bench": {}}
+    data: dict[str, Any] = {
+        "env": {},
+        "train": {},
+        "align": {},
+        "eval": {},
+        "bench": {},
+        "prefill": {},
+        "kv": [],
+        "vllm_kv": {},
+        "cache": {},
+    }
     if (runs / "env.json").exists():
         data["env"] = json.loads((runs / "env.json").read_text())
     for p in sorted(runs.glob("train/*/train_metrics.json")):
@@ -56,7 +75,140 @@ def collect(runs: Path) -> dict[str, Any]:
         }
     for p in sorted(runs.glob("bench/*.json")):
         data["bench"][p.stem] = json.loads(p.read_text())
+    for p in sorted(runs.glob("align/*/train_metrics.json")):
+        data["align"][p.parent.name] = json.loads(p.read_text())
+    for p in sorted(runs.glob("prefill/*.json")):
+        data["prefill"][p.stem] = json.loads(p.read_text())
+    for name, key in (("kv.json", "kv"), ("vllm-kv.json", "vllm_kv"), ("cache-trap.json", "cache")):
+        if (runs / name).exists():
+            data[key] = json.loads((runs / name).read_text())
     return data
+
+
+def _align_table(align: dict[str, Any]) -> list[str]:
+    lines = [
+        "| Stage | Data | Optimizer steps | Train time | Signal at start -> end |",
+        "|---|---|---:|---:|---|",
+    ]
+    for name, m in align.items():
+        curve = m.get("curve") or []
+        key = "rewards/accuracies" if m["method"] == "dpo" else "reward"
+        vals = [c[key] for c in curve if key in c]
+        sig = "-"
+        if vals:
+            k = max(1, len(vals) // 4)
+            first, last = sum(vals[:k]) / k, sum(vals[-k:]) / k
+            label = "preference accuracy" if m["method"] == "dpo" else "mean reward"
+            sig = f"{label} {first:.2f} -> {last:.2f}"
+        data = (
+            f"{m['examples']} preference pairs"
+            if m["method"] == "dpo"
+            else (f"{m['examples']} prompts x {m['config']['num_generations']} samples")
+        )
+        lines.append(
+            f"| {name.upper()} (TRL) | {data} | {m['optimizer_steps']} "
+            f"| {m['train_seconds'] / 60:.0f} min | {sig} |"
+        )
+    return lines
+
+
+def _prefill_table(name: str, d: dict[str, Any]) -> list[str]:
+    lines = [
+        f"**{d.get('server', name)}**, one request at a time, 32 output tokens:",
+        "",
+        "| Prompt tokens | TTFT (prefill) | Prefill tok/s | TPOT (decode) |",
+        "|---:|---:|---:|---:|",
+    ]
+    for p in d["points"]:
+        lines.append(
+            f"| {p['prompt_tokens']:.0f} | {p['ttft_s']:.2f} s | {p['prefill_tok_per_s']:.0f} "
+            f"| {p['tpot_ms']:.0f} ms |"
+        )
+    return lines
+
+
+def _kv_table(kv: list[dict[str, Any]], vllm_kv: dict[str, Any]) -> list[str]:
+    lines = [
+        "| Model | Layers | Query / KV heads | KV bytes per token (bf16) | Tokens in 4 GiB (bf16) "
+        "| Full 4k-context sequences |",
+        "|---|---:|---|---:|---:|---:|",
+    ]
+    for r in kv:
+        b = r["by_dtype"]["bf16"]
+        lines.append(
+            f"| `{r['model']}` | {r['layers']} | {r['query_heads']} / {r['kv_heads']} "
+            f"| {b['bytes_per_token']:,} | {b['tokens_in_cache']:,} "
+            f"| {b['max_concurrent_full_context']} |"
+        )
+    if vllm_kv:
+        lines += [
+            "",
+            f"vLLM on the runner reported a KV cache of **{vllm_kv['tokens']:,} tokens** for "
+            f"{vllm_kv['gib']} GiB in {vllm_kv['dtype']}, i.e. "
+            f"{vllm_kv['gib'] * 2**30 / vllm_kv['tokens']:,.0f} bytes per token.",
+        ]
+    return lines
+
+
+def _cost_table(bench: dict[str, Any]) -> list[str]:
+    """Self-hosted cost per 1,000 DocVault requests vs paying an API per token."""
+    rows = []
+    mean_in = mean_out = None
+    for name, b in bench.items():
+        levels = [lv for lv in b["levels"] if lv.get("usd_per_1k_requests")]
+        if not levels:
+            continue
+        best = max(levels, key=lambda lv: lv["req_per_s"])
+        mean_in, mean_out = best["mean_input_tokens"], best["mean_output_tokens"]
+        server = (b.get("meta") or {}).get("server", name)
+        rows.append(
+            f"| Self-hosted: {server}, concurrency {best['concurrency']} "
+            f"| ${best['usd_per_1k_requests']:.3f} | {best['req_per_s'] * 3600:,.0f} |"
+        )
+    if mean_in is None:
+        return []
+    for api, (pin, pout) in API_PRICES.items():
+        per_1k = (mean_in * pin + mean_out * pout) / 1e6 * 1000
+        rows.append(f"| API: {api} (${pin}/${pout} per M tokens) | ${per_1k:.3f} | pay per use |")
+    return [
+        f"Per 1,000 DocVault requests (~{mean_in:.0f} input and ~{mean_out:.0f} output tokens "
+        "each, the measured average). Self-hosted cost assumes the machine is kept fully busy at "
+        "the measured throughput; an idle server still bills by the hour.",
+        "",
+        "| Option | $ per 1,000 requests | Max requests / hour |",
+        "|---|---:|---:|",
+        *rows,
+    ]
+
+
+def _cache_section(c: dict[str, Any]) -> list[str]:
+    sim = c["similarity"]
+    lines = [
+        f"{c['paraphrases']} paraphrase pairs (same answer) and {c['near_misses']} near-miss "
+        f"pairs (different answer) of DocVault questions, embedded with `{c['embedder']}`.",
+        "",
+        f"Mean cosine similarity: paraphrases {sim['paraphrase_mean']:.3f} (lowest "
+        f"{sim['paraphrase_min']:.3f}), near-misses {sim['near_miss_mean']:.3f} (highest "
+        f"{sim['near_miss_max']:.3f}).",
+        "",
+        "| Threshold | Paraphrases served from cache | Near-misses served (wrong answer) |",
+        "|---:|---:|---:|",
+    ]
+    for r in c["thresholds"]:
+        lines.append(
+            f"| {r['threshold']:.3f} | {_pct(r['paraphrase_hit_rate'])} "
+            f"| {_pct(r['wrong_answer_rate'])} |"
+        )
+    ex = c["exact_match"]
+    lines += [
+        f"| exact match | {_pct(ex['paraphrase_hit_rate'])} | {_pct(ex['wrong_answer_rate'])} |",
+        "",
+        "Closest near-misses:",
+        "",
+    ]
+    for p in c["most_similar_near_misses"][:3]:
+        lines.append(f'- {p["similarity"]:.3f}: "{p["a"]}" vs "{p["b"]}"')
+    return lines
 
 
 def _eval_table(dataset: str, systems: dict[str, dict[str, Any]]) -> list[str]:
@@ -202,6 +354,8 @@ def render(data: dict[str, Any], *, title: str = "DocVault Tune: live results") 
         ]
     if data["train"]:
         out += ["## Training", "", *_train_table(data["train"]), ""]
+    if data.get("align"):
+        out += ["## Preference tuning on top of LoRA SFT", "", *_align_table(data["align"]), ""]
     for ds, label in DATASETS.items():
         systems = {n: v[ds] for n, v in data["eval"].items() if ds in v}
         if not systems:
@@ -222,6 +376,17 @@ def render(data: dict[str, Any], *, title: str = "DocVault Tune: live results") 
         out += ["## Serving", ""]
         for name, b in data["bench"].items():
             out += [*_bench_table(name, b), ""]
+    if data.get("prefill"):
+        out += ["## Prefill vs decode", ""]
+        for name, d in data["prefill"].items():
+            out += [*_prefill_table(name, d), ""]
+    if data.get("kv"):
+        out += ["## KV cache sizing", "", *_kv_table(data["kv"], data.get("vllm_kv") or {}), ""]
+    cost = _cost_table(data["bench"]) if data["bench"] else []
+    if cost:
+        out += ["## Self-host vs API", "", *cost, ""]
+    if data.get("cache"):
+        out += ["## Semantic cache trap", "", *_cache_section(data["cache"]), ""]
     return "\n".join(out).rstrip() + "\n"
 
 
@@ -236,6 +401,14 @@ def compact(data: dict[str, Any]) -> dict[str, Any]:
         "loss_curves": {k: v.get("loss_curve", []) for k, v in data["train"].items()},
         "eval": {n: {ds: v["summary"] for ds, v in d.items()} for n, d in data["eval"].items()},
         "bench": data["bench"],
+        "align": {
+            k: {kk: vv for kk, vv in v.items() if kk != "curve"} for k, v in data["align"].items()
+        },
+        "align_curves": {k: v.get("curve", []) for k, v in data["align"].items()},
+        "prefill": data["prefill"],
+        "kv": data["kv"],
+        "vllm_kv": data["vllm_kv"],
+        "cache": data["cache"],
     }
 
 

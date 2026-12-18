@@ -51,7 +51,7 @@ vllm: ## vLLM CPU server on :8000 serving merged/
 		--model /model --served-model-name docvault-tune --max-model-len 4096 --max-num-seqs 16
 
 bench: ## Load test the server on :8000
-	uv run docvault-tune bench --url http://127.0.0.1:8000 --model docvault-tune --name vllm \
+	uv run docvault-tune bench --url http://127.0.0.1:8000/v1 --model docvault-tune --name vllm \
 		--concurrency 1,2,4,8,16 --usd-per-hour $(USD_PER_HOUR) --out runs/bench/vllm.json
 
 report: ## Markdown report from runs/

@@ -34,14 +34,22 @@ Generate = Callable[[list[dict[str, str]]], Output]
 
 
 def openai_generate(
-    base_url: str, model: str, *, max_tokens: int = 192, timeout: float = 600
+    base_url: str,
+    model: str,
+    *,
+    max_tokens: int = 192,
+    timeout: float = 600,
+    headers: dict[str, str] | None = None,
 ) -> Generate:
-    client = httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout)
+    """Any OpenAI-compatible endpoint. `base_url` includes the version path, e.g.
+    http://127.0.0.1:8000/v1 (vLLM) or https://<account>.services.ai.azure.com/openai/v1
+    (Azure AI Foundry)."""
+    client = httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout, headers=headers)
 
     def gen(messages: list[dict[str, str]]) -> Output:
         start = time.perf_counter()
         r = client.post(
-            "/v1/chat/completions",
+            "/chat/completions",
             json={"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0},
         )
         r.raise_for_status()

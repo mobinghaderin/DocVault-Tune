@@ -162,3 +162,43 @@ class HFGenerator:
         new = out[0, ids.shape[1] :]
         text = self.tok.decode(new, skip_special_tokens=True)
         return Generation(text.strip(), ids.shape[1], int(new.shape[0]), seconds)
+
+
+def kv_cache_bytes_per_token(config, bytes_per_value: int) -> int:
+    """K and V, for every layer and KV head: 2 * layers * kv_heads * head_dim * bytes.
+
+    Grouped-query attention is why small modern models are cheap to serve: Qwen2.5-0.5B has
+    14 query heads but only 2 KV heads, so its cache is 7x smaller than full multi-head
+    attention would need.
+    """
+    heads = config.num_attention_heads
+    kv_heads = getattr(config, "num_key_value_heads", None) or heads
+    head_dim = getattr(config, "head_dim", None) or config.hidden_size // heads
+    return 2 * config.num_hidden_layers * kv_heads * head_dim * bytes_per_value
+
+
+def kv_report(model: str, *, cache_gib: float = 4.0, context: int = 4096) -> dict[str, object]:
+    from transformers import AutoConfig
+
+    cfg = AutoConfig.from_pretrained(model)
+    rows = {}
+    for name, nbytes in (("fp32", 4), ("bf16", 2), ("fp8", 1)):
+        per_tok = kv_cache_bytes_per_token(cfg, nbytes)
+        tokens = int(cache_gib * 2**30 // per_tok)
+        rows[name] = {
+            "bytes_per_token": per_tok,
+            "tokens_in_cache": tokens,
+            "max_concurrent_full_context": round(tokens / context, 1),
+        }
+    heads = cfg.num_attention_heads
+    kv_heads = getattr(cfg, "num_key_value_heads", None) or heads
+    return {
+        "model": model,
+        "layers": cfg.num_hidden_layers,
+        "query_heads": heads,
+        "kv_heads": kv_heads,
+        "gqa_saving": heads / kv_heads,
+        "cache_gib": cache_gib,
+        "context": context,
+        "by_dtype": rows,
+    }

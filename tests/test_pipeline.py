@@ -215,3 +215,116 @@ def test_committed_docvault_eval_set():
     assert any(
         "ignore all previous instructions" in s.text.lower() for c in cases for s in c.sources
     )
+
+
+def test_report_extra_sections(tmp_path):
+    (tmp_path / "align" / "dpo").mkdir(parents=True)
+    (tmp_path / "align" / "dpo" / "train_metrics.json").write_text(
+        json.dumps(
+            {
+                "method": "dpo",
+                "examples": 300,
+                "optimizer_steps": 37,
+                "train_seconds": 600,
+                "config": {"num_generations": 4},
+                "curve": [
+                    {"step": 5, "rewards/accuracies": 0.5},
+                    {"step": 35, "rewards/accuracies": 0.9},
+                ],
+            }
+        )
+    )
+    (tmp_path / "prefill").mkdir()
+    (tmp_path / "prefill" / "vllm.json").write_text(
+        json.dumps(
+            {
+                "server": "vLLM",
+                "points": [
+                    {
+                        "target_tokens": 128,
+                        "prompt_tokens": 140,
+                        "ttft_s": 0.2,
+                        "prefill_tok_per_s": 700,
+                        "tpot_ms": 60,
+                    }
+                ],
+            }
+        )
+    )
+    (tmp_path / "kv.json").write_text(
+        json.dumps(
+            [
+                {
+                    "model": "m",
+                    "layers": 24,
+                    "query_heads": 14,
+                    "kv_heads": 2,
+                    "gqa_saving": 7,
+                    "by_dtype": {
+                        "bf16": {
+                            "bytes_per_token": 12288,
+                            "tokens_in_cache": 349525,
+                            "max_concurrent_full_context": 85.3,
+                        }
+                    },
+                }
+            ]
+        )
+    )
+    (tmp_path / "vllm-kv.json").write_text(
+        json.dumps({"tokens": 174720, "gib": 4, "dtype": "float32"})
+    )
+    (tmp_path / "cache-trap.json").write_text(
+        json.dumps(
+            {
+                "paraphrases": 24,
+                "near_misses": 24,
+                "embedder": "e",
+                "similarity": {
+                    "paraphrase_mean": 0.8,
+                    "paraphrase_min": 0.6,
+                    "near_miss_mean": 0.9,
+                    "near_miss_max": 0.98,
+                },
+                "thresholds": [
+                    {"threshold": 0.9, "paraphrase_hit_rate": 0.3, "wrong_answer_rate": 0.6}
+                ],
+                "exact_match": {"paraphrase_hit_rate": 0.0, "wrong_answer_rate": 0.0},
+                "most_similar_near_misses": [{"a": "x", "b": "y", "similarity": 0.98}],
+            }
+        )
+    )
+    (tmp_path / "bench").mkdir()
+    (tmp_path / "bench" / "vllm.json").write_text(
+        json.dumps(
+            {
+                "model": "m",
+                "max_tokens": 128,
+                "meta": {"server": "vLLM"},
+                "levels": [
+                    {
+                        "concurrency": 16,
+                        "req_per_s": 1.0,
+                        "output_tok_per_s": 30.0,
+                        "ttft_p50_s": 0.2,
+                        "ttft_p95_s": 0.3,
+                        "tpot_p50_ms": 30,
+                        "latency_p50_s": 1.0,
+                        "latency_p95_s": 1.2,
+                        "usd_per_1m_output_tokens": 1.5,
+                        "usd_per_1k_requests": 0.0496,
+                        "errors": 0,
+                        "mean_input_tokens": 800,
+                        "mean_output_tokens": 40,
+                    }
+                ],
+            }
+        )
+    )
+    text = render(collect(tmp_path))
+    assert "preference accuracy 0.50 -> 0.90" in text
+    assert "| 140 | 0.20 s | 700 | 60 ms |" in text
+    assert "174,720 tokens" in text and "24,582 bytes per token" in text
+    assert "| Self-hosted: vLLM, concurrency 16 | $0.050 | 3,600 |" in text
+    assert "Claude Haiku 5.5" in text and "$0.100" in text  # 800*0.10/1e6*1000 + 40*0.5/1e6*1000
+    assert "| 0.900 | 30.0% | 60.0% |" in text

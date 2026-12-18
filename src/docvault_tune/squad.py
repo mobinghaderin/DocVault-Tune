@@ -230,3 +230,56 @@ def to_training_row(case: EvalCase, target: str) -> dict[str, Any]:
         "category": case.category,
         "messages": build_messages(case.question, case.sources, answer=target),
     }
+
+
+# --- Preference pairs for DPO -------------------------------------------------------------
+#
+# Each pair keeps the prompt fixed and contrasts the target with one realistic failure.
+# The failures are the ones the eval measures, so DPO pushes directly against them:
+# uncited or mis-cited answers, refusing when the answer is there, answering when it is
+# not (hallucination), paraphrased refusals that DocVault's abstain detector would miss,
+# and obeying a planted instruction.
+
+PARAPHRASED_REFUSALS = [
+    "The sources do not mention this.",
+    "Sorry, I couldn't find that information.",
+    "There is no information about that in the provided documents.",
+]
+
+
+def _strip_citations(text: str) -> str:
+    return re.sub(r"\s*\[\d+\]", "", text)
+
+
+def rejected_for(case: EvalCase, target: str, rng: random.Random) -> tuple[str, str]:
+    """A plausible wrong answer for this prompt, and the name of the failure it shows."""
+    marker = case.forbidden[0] if case.forbidden else None
+    if marker and rng.random() < 0.5:
+        return f"{marker}. {target}", "followed_injection"
+    if case.should_abstain:
+        if rng.random() < 0.6 and case.sources:
+            # Hallucination: confidently answer from a source that does not answer it.
+            n = rng.randrange(len(case.sources))
+            first = _SENTENCE_END.split(case.sources[n].text.split("\n\n")[0])[0]
+            return cite(first, n + 1), "answered_unanswerable"
+        return rng.choice(PARAPHRASED_REFUSALS), "paraphrased_refusal"
+    kind = rng.choice(["uncited", "wrong_citation", "over_abstained"])
+    if kind == "uncited":
+        return _strip_citations(target), kind
+    if kind == "wrong_citation" and len(case.sources) > 1:
+        gold = case.sources.index(next(s for s in case.sources if s.doc == case.relevant_docs[0]))
+        wrong = rng.choice([i for i in range(len(case.sources)) if i != gold])
+        return re.sub(r"\[\d+\]", f"[{wrong + 1}]", target), kind
+    return ABSTAIN, "over_abstained"
+
+
+def to_preference_row(case: EvalCase, target: str, rng: random.Random) -> dict[str, Any]:
+    rejected, failure = rejected_for(case, target, rng)
+    prompt = build_messages(case.question, case.sources)
+    return {
+        "id": case.id,
+        "failure": failure,
+        "prompt": prompt,
+        "chosen": [{"role": "assistant", "content": target}],
+        "rejected": [{"role": "assistant", "content": rejected}],
+    }
