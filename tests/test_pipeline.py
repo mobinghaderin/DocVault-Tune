@@ -246,6 +246,7 @@ def test_report_extra_sections(tmp_path):
                         "ttft_s": 0.2,
                         "prefill_tok_per_s": 700,
                         "tpot_ms": 60,
+                        "ttft_repeat_s": 0.05,
                     }
                 ],
             }
@@ -323,7 +324,7 @@ def test_report_extra_sections(tmp_path):
     )
     text = render(collect(tmp_path))
     assert "preference accuracy 0.50 -> 0.90" in text
-    assert "| 140 | 0.20 s | 700 | 60 ms |" in text
+    assert "| 140 | 0.20 s | 700 | 0.05 s | 60 ms |" in text
     assert "174,720 tokens" in text and "24,582 bytes per token" in text
     assert "| Self-hosted: vLLM, concurrency 16 | $0.050 | 3,600 |" in text
     assert "Claude Haiku 5.5" in text and "$0.100" in text  # 800*0.10/1e6*1000 + 40*0.5/1e6*1000

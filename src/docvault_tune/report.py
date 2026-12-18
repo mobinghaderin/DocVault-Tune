@@ -116,13 +116,14 @@ def _prefill_table(name: str, d: dict[str, Any]) -> list[str]:
     lines = [
         f"**{d.get('server', name)}**, one request at a time, 32 output tokens:",
         "",
-        "| Prompt tokens | TTFT (prefill) | Prefill tok/s | TPOT (decode) |",
-        "|---:|---:|---:|---:|",
+        "| Prompt tokens | TTFT (prefill) | Prefill tok/s | TTFT, same prompt again "
+        "| TPOT (decode) |",
+        "|---:|---:|---:|---:|---:|",
     ]
     for p in d["points"]:
         lines.append(
             f"| {p['prompt_tokens']:.0f} | {p['ttft_s']:.2f} s | {p['prefill_tok_per_s']:.0f} "
-            f"| {p['tpot_ms']:.0f} ms |"
+            f"| {p.get('ttft_repeat_s', 0):.2f} s | {p['tpot_ms']:.0f} ms |"
         )
     return lines
 

@@ -21,6 +21,7 @@ import itertools
 import json
 import statistics
 import time
+import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -231,11 +232,19 @@ FILLER = (
 )
 
 
-def filler_prompt(approx_tokens: int) -> list[dict[str, str]]:
+def filler_prompt(approx_tokens: int, salt: str = "") -> list[dict[str, str]]:
+    """A prompt of about `approx_tokens` tokens. A unique `salt` at the very start defeats
+    vLLM's automatic prefix caching, which would otherwise skip the prefill of any prompt
+    it has seen before and make every TTFT look the same."""
     words = FILLER.split()
     n = max(1, int(approx_tokens * 0.75))  # ~0.75 English words per token
     text = " ".join(words[i % len(words)] for i in range(n))
-    return [{"role": "user", "content": f"{text}\n\nIn one sentence, what is this text about?"}]
+    return [
+        {
+            "role": "user",
+            "content": f"Ref {salt}.\n{text}\n\nIn one sentence, what is this text about?",
+        }
+    ]
 
 
 @dataclass(slots=True)
@@ -245,6 +254,7 @@ class PrefillPoint:
     ttft_s: float
     prefill_tok_per_s: float
     tpot_ms: float
+    ttft_repeat_s: float  # the identical prompt sent again: a prefix-cache hit on vLLM
 
 
 async def prefill_sweep(
@@ -261,8 +271,13 @@ async def prefill_sweep(
     async with httpx.AsyncClient(base_url=url.rstrip("/"), timeout=1800, headers=headers) as c:
         await one_request(c, model, filler_prompt(64), 4)
         for n in lengths:
-            rs = [await one_request(c, model, filler_prompt(n), max_tokens) for _ in range(repeats)]
+            rs, again = [], []
+            for _ in range(repeats):
+                messages = filler_prompt(n, uuid.uuid4().hex)
+                rs.append(await one_request(c, model, messages, max_tokens))
+                again.append(await one_request(c, model, messages, max_tokens))
             ok = [r for r in rs if r.ok]
+            ok_again = [r for r in again if r.ok]
             if not ok:
                 continue
             ttft = statistics.median(r.ttft for r in ok)
@@ -274,10 +289,12 @@ async def prefill_sweep(
                 ttft,
                 prompt / ttft if ttft else 0.0,
                 1000 * statistics.median(tpots) if tpots else 0.0,
+                statistics.median(r.ttft for r in ok_again) if ok_again else 0.0,
             )
             points.append(p)
             log(
                 f"prefill {p.prompt_tokens:6.0f} tok: ttft {p.ttft_s:.2f}s "
-                f"({p.prefill_tok_per_s:.0f} tok/s), tpot {p.tpot_ms:.0f} ms"
+                f"({p.prefill_tok_per_s:.0f} tok/s), same prompt again {p.ttft_repeat_s:.2f}s, "
+                f"tpot {p.tpot_ms:.0f} ms"
             )
     return points
