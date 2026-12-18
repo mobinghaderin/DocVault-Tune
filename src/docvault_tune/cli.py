@@ -80,7 +80,9 @@ def _eval(a: argparse.Namespace) -> None:
     from docvault_tune.schema import load_cases
 
     cases = load_cases(a.dataset, a.limit)
-    meta: dict[str, object] = {"model": a.model, "backend": a.backend}
+    from docvault_tune.models import cpu_model
+
+    meta: dict[str, object] = {"model": a.model, "backend": a.backend, "cpu": cpu_model()}
     if a.backend == "openai":
         gen = openai_generate(a.url, a.model, max_tokens=a.max_new_tokens)
     else:
@@ -158,7 +160,9 @@ def _bench(a: argparse.Namespace) -> None:
             usd_per_hour=a.usd_per_hour,
         )
     )
-    result.meta = {"server": a.server or a.name}
+    from docvault_tune.models import cpu_model
+
+    result.meta = {"server": a.server or a.name, "cpu": cpu_model()}
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     Path(a.out).write_text(json.dumps(result.to_dict(), indent=2))
 
@@ -174,19 +178,11 @@ def _env(a: argparse.Namespace) -> None:
 
     import torch
 
-    from docvault_tune.models import cpu_flags, dtype_name, pick_dtype
+    from docvault_tune.models import cpu_flags, cpu_model, dtype_name, pick_dtype
 
-    model = "unknown"
-    try:
-        for line in Path("/proc/cpuinfo").read_text().splitlines():
-            if line.startswith("model name"):
-                model = line.split(":", 1)[1].strip()
-                break
-    except OSError:
-        pass
     flags = cpu_flags()
     env = {
-        "cpu": model,
+        "cpu": cpu_model(),
         "cores": os.cpu_count(),
         "isa": "AMX"
         if "amx_bf16" in flags

@@ -81,6 +81,17 @@ def _eval_table(dataset: str, systems: dict[str, dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _hardware_note(systems: dict[str, dict[str, Any]]) -> list[str]:
+    """Each eval ran in its own job, possibly on a different CPU: latency is per machine."""
+    parts = []
+    for name in sorted(systems, key=_sort_key):
+        s = systems[name]["summary"]
+        if s.get("cpu"):
+            dtype = f", {s['dtype']}" if s.get("dtype") else ""
+            parts.append(f"`{name}`: {s['cpu']}{dtype}")
+    return ["Latency was measured on: " + "; ".join(parts) + "."] if parts else []
+
+
 def _paired_table(systems: dict[str, dict[str, Any]]) -> list[str]:
     if BASELINE not in systems:
         return []
@@ -105,6 +116,25 @@ def _paired_table(systems: dict[str, dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _parity(systems: dict[str, dict[str, Any]]) -> list[str]:
+    """Same weights, two runtimes: does vLLM give the answers transformers gave?"""
+    lines = []
+    for name in sorted(systems, key=_sort_key):
+        if not name.endswith("-vllm") or name.removesuffix("-vllm") not in systems:
+            continue
+        ref = {r["id"]: r for r in systems[name.removesuffix("-vllm")]["records"]}
+        got = {r["id"]: r for r in systems[name]["records"]}
+        ids = [i for i in ref if i in got]
+        same_text = sum(ref[i]["output"].strip() == got[i]["output"].strip() for i in ids)
+        same_verdict = sum(bool(ref[i]["correct"]) == bool(got[i]["correct"]) for i in ids)
+        lines.append(
+            f"`{name}` vs `{name.removesuffix('-vllm')}` (same merged weights, vLLM vs "
+            f"transformers): identical text on {same_text}/{len(ids)} cases, same verdict on "
+            f"{same_verdict}/{len(ids)}."
+        )
+    return lines
+
+
 def _category_table(systems: dict[str, dict[str, Any]]) -> list[str]:
     cats = sorted({c for s in systems.values() for c in s["summary"]["by_category"]})
     names = sorted(systems, key=_sort_key)
@@ -123,7 +153,7 @@ def _category_table(systems: dict[str, dict[str, Any]]) -> list[str]:
 
 def _train_table(train: dict[str, Any]) -> list[str]:
     lines = [
-        "| Method | Precision of frozen base | Trainable params | Examples | Optimizer steps "
+        "| Method | Frozen base, CPU | Trainable params | Examples | Optimizer steps "
         "| Train time | s / example | Mean loss | Peak RAM | Adapter size |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
@@ -132,7 +162,7 @@ def _train_table(train: dict[str, Any]) -> list[str]:
         params = f"{t['trainable_params'] / 1e6:.2f} M ({t['trainable_pct']:.2f}%)"
         ram = f"{t['peak_rss_mb'] / 1024:.1f} GB"
         lines.append(
-            f"| {name.upper()} | {base} | {params} "
+            f"| {name.upper()} | {base} on {t.get('cpu', '?')} | {params} "
             f"| {t['examples']} | {t['optimizer_steps']} | {t['train_seconds'] / 60:.0f} min "
             f"| {t['seconds_per_example']:.1f} | {t['final_loss']:.3f} | {ram} "
             f"| {t['adapter_mb']:.1f} MB |"
@@ -141,8 +171,10 @@ def _train_table(train: dict[str, Any]) -> list[str]:
 
 
 def _bench_table(name: str, b: dict[str, Any]) -> list[str]:
+    cpu = (b.get("meta") or {}).get("cpu")
+    server = (b.get("meta") or {}).get("server", name)
     lines = [
-        f"**{name}** (`{b['model']}`, max {b['max_tokens']} output tokens)",
+        f"**{server}** (max {b['max_tokens']} output tokens" + (f", {cpu})" if cpu else ")"),
         "",
         "| Concurrency | Requests/s | Output tok/s | TTFT p50 | TTFT p95 | TPOT p50 | Latency p50 "
         "| Latency p95 | $ / 1M output tokens | Errors |",
@@ -176,9 +208,15 @@ def render(data: dict[str, Any], *, title: str = "DocVault Tune: live results") 
             continue
         n = next(iter(systems.values()))["summary"]["n"]
         out += [f"## {label}, {n} cases", "", *_eval_table(ds, systems), ""]
+        note = _hardware_note(systems)
+        if note:
+            out += [*note, ""]
         paired = _paired_table(systems)
         if paired:
             out += ["Paired against the base model on the same cases:", "", *paired, ""]
+        parity = _parity(systems)
+        if parity:
+            out += [*parity, ""]
         out += ["Correct by category:", "", *_category_table(systems), ""]
     if data["bench"]:
         out += ["## Serving", ""]

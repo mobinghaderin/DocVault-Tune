@@ -23,7 +23,7 @@ from typing import Any
 
 import torch
 
-from docvault_tune.models import dtype_name, pick_dtype, quant_config
+from docvault_tune.models import cpu_model, dtype_name, pick_dtype, quant_config
 from docvault_tune.schema import read_jsonl
 
 IGNORE = -100
@@ -195,12 +195,16 @@ def train(cfg: TrainConfig) -> dict[str, Any]:
     result = trainer.train()
     seconds = time.perf_counter() - start
 
+    seen = trainer.state.global_step * cfg.batch_size * cfg.grad_accum
+    if cfg.max_steps < 0:  # the last accumulation window of an epoch can be partial
+        seen = min(seen, round(len(examples) * cfg.epochs))
     model.save_pretrained(out / "adapter")
     tok.save_pretrained(out / "adapter")
     losses = [h for h in trainer.state.log_history if "loss" in h]
     metrics = {
         "config": asdict(cfg),
         "dtype": dtype_name(dtype),
+        "cpu": cpu_model(),
         "torch_threads": torch.get_num_threads(),
         "examples": len(examples),
         "skipped_too_long": skipped,
@@ -211,7 +215,8 @@ def train(cfg: TrainConfig) -> dict[str, Any]:
         "trainable_pct": 100 * trainable / total,
         "optimizer_steps": trainer.state.global_step,
         "train_seconds": seconds,
-        "seconds_per_example": seconds / max(1, len(examples) * cfg.epochs),
+        "examples_seen": seen,
+        "seconds_per_example": seconds / max(1, seen),
         "final_loss": result.training_loss,
         "loss_curve": [{"step": h["step"], "loss": h["loss"]} for h in losses],
         "peak_rss_mb": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,

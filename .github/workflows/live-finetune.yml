@@ -159,22 +159,11 @@ jobs:
           uv run docvault-tune merge --model "$BASE_MODEL" --adapter runs/train/lora/adapter \
             --out merged --dtype "$DTYPE"
           ls -la merged
+      - run: lscpu | head -n 20
       - name: Start vLLM (CPU build)
         id: vllm
         continue-on-error: true
-        run: |
-          VDTYPE=$([ "$DTYPE" = bf16 ] && echo bfloat16 || echo float32)
-          docker run -d --name vllm --security-opt seccomp=unconfined --cap-add SYS_NICE \
-            --shm-size=4g -p 8000:8000 -v "$PWD/merged:/model:ro" \
-            -e VLLM_CPU_KVCACHE_SPACE=4 "$VLLM_IMAGE" \
-            --model /model --served-model-name docvault-tune --dtype "$VDTYPE" \
-            --max-model-len 4096 --max-num-seqs 16
-          timeout 1200 bash -c 'until curl -sf http://127.0.0.1:8000/health; do
-            docker ps -q -f name=vllm | grep -q . || exit 1; sleep 5; done'
-          curl -s http://127.0.0.1:8000/v1/models
-      - name: vLLM logs
-        if: always()
-        run: docker logs vllm 2>&1 | tail -n 80 || true
+        run: scripts/start_vllm.sh auto
       - name: Eval through vLLM (same answers as transformers?)
         if: steps.vllm.outcome == 'success'
         run: |
@@ -183,14 +172,34 @@ jobs:
               --model docvault-tune --name lora-vllm --dataset "${ds#*:}" \
               --out "runs/eval/lora-vllm/${ds%%:*}"
           done
-      - name: Load test vLLM
+      - name: Load test vLLM (default thread binding)
         if: steps.vllm.outcome == 'success'
         run: >
           uv run docvault-tune bench --url http://127.0.0.1:8000 --model docvault-tune
-          --name vllm --server "vLLM $VLLM_IMAGE" --concurrency 1,2,4,8,16
+          --name vllm --server "vLLM, default CPU binding" --concurrency 1,2,4,8,16
           --requests-per-worker 4 --min-requests 12 --max-tokens 128
           --usd-per-hour "$USD_PER_HOUR" --out runs/bench/vllm.json
-      - run: docker rm -f vllm || true
+      - name: vLLM logs
+        if: always()
+        run: |
+          docker logs vllm 2>&1 | grep -vE "GET /health|POST /v1" | head -n 150 || true
+          docker rm -f vllm || true
+      - name: Start vLLM with OpenMP bound to all 4 vCPUs
+        id: vllm_all
+        continue-on-error: true
+        run: scripts/start_vllm.sh 0-3
+      - name: Load test vLLM (all vCPUs)
+        if: steps.vllm_all.outcome == 'success'
+        run: >
+          uv run docvault-tune bench --url http://127.0.0.1:8000 --model docvault-tune
+          --name vllm-all-vcpus --server "vLLM, OpenMP on all 4 vCPUs" --concurrency 1,2,4,8,16
+          --requests-per-worker 4 --min-requests 12 --max-tokens 128
+          --usd-per-hour "$USD_PER_HOUR" --out runs/bench/vllm-all-vcpus.json
+      - name: vLLM logs (all vCPUs)
+        if: always()
+        run: |
+          docker logs vllm 2>&1 | grep -iE "omp|thread|bind|cpu" | head -n 40 || true
+          docker rm -f vllm || true
       - name: Load test the naive transformers server
         run: |
           uv run docvault-tune serve-hf --model merged --port 8001 &
