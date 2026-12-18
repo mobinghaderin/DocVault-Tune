@@ -1,0 +1,213 @@
+"""Latency, throughput and cost of an OpenAI-compatible endpoint under concurrent load.
+
+For each concurrency level, N workers send streaming chat requests back to back, using
+real DocVault prompts (system rules + retrieved sources + question), and the client
+measures per request:
+
+* TTFT, time to first token: queueing + prefill of the ~700-token prompt.
+* TPOT, time per output token after the first: the decode speed a user sees.
+* End-to-end latency.
+
+and per level: requests/s and output tokens/s across all workers. Cost per million
+output tokens is the machine's hourly price divided by the tokens it produced in that
+hour at that load: cheap hardware is not cheap if it is idle, and a fast server is cheap
+only when it is kept busy.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import itertools
+import json
+import statistics
+import time
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import httpx
+
+from docvault_tune.evaluate import percentile
+from docvault_tune.prompts import build_messages
+from docvault_tune.schema import EvalCase
+
+
+@dataclass(slots=True)
+class RequestResult:
+    ok: bool
+    ttft: float = 0.0
+    latency: float = 0.0
+    output_tokens: int = 0
+    input_tokens: int = 0
+    error: str | None = None
+
+    @property
+    def tpot(self) -> float | None:
+        if self.output_tokens <= 1:
+            return None
+        return (self.latency - self.ttft) / (self.output_tokens - 1)
+
+
+@dataclass(slots=True)
+class LevelResult:
+    concurrency: int
+    requests: int
+    errors: int
+    wall_s: float
+    req_per_s: float
+    output_tok_per_s: float
+    ttft_p50_s: float
+    ttft_p95_s: float
+    tpot_p50_ms: float
+    latency_p50_s: float
+    latency_p95_s: float
+    mean_input_tokens: float
+    mean_output_tokens: float
+    usd_per_1m_output_tokens: float | None = None
+    usd_per_1k_requests: float | None = None
+
+
+@dataclass(slots=True)
+class BenchResult:
+    name: str
+    url: str
+    model: str
+    max_tokens: int
+    usd_per_hour: float | None
+    levels: list[LevelResult] = field(default_factory=list)
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+async def one_request(
+    client: httpx.AsyncClient, model: str, messages: list[dict[str, str]], max_tokens: int
+) -> RequestResult:
+    body = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "temperature": 0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+    }
+    start = time.perf_counter()
+    ttft = None
+    pieces = 0
+    usage: dict[str, int] = {}
+    try:
+        async with client.stream("POST", "/v1/chat/completions", json=body) as r:
+            r.raise_for_status()
+            async for line in r.aiter_lines():
+                if not line.startswith("data: "):
+                    continue
+                data = line[6:].strip()
+                if data == "[DONE]":
+                    break
+                chunk = json.loads(data)
+                if chunk.get("usage"):
+                    usage = chunk["usage"]
+                for choice in chunk.get("choices", []):
+                    if choice.get("delta", {}).get("content"):
+                        pieces += 1
+                        if ttft is None:
+                            ttft = time.perf_counter() - start
+    except (httpx.HTTPError, json.JSONDecodeError) as exc:
+        return RequestResult(ok=False, error=f"{type(exc).__name__}: {exc}")
+    latency = time.perf_counter() - start
+    return RequestResult(
+        ok=True,
+        ttft=ttft if ttft is not None else latency,
+        latency=latency,
+        output_tokens=usage.get("completion_tokens", pieces),
+        input_tokens=usage.get("prompt_tokens", 0),
+    )
+
+
+async def run_level(
+    client: httpx.AsyncClient,
+    model: str,
+    prompts: list[list[dict[str, str]]],
+    concurrency: int,
+    n_requests: int,
+    max_tokens: int,
+) -> tuple[list[RequestResult], float]:
+    queue: asyncio.Queue[list[dict[str, str]]] = asyncio.Queue()
+    for p in itertools.islice(itertools.cycle(prompts), n_requests):
+        queue.put_nowait(p)
+    results: list[RequestResult] = []
+
+    async def worker() -> None:
+        while True:
+            try:
+                messages = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                return
+            results.append(await one_request(client, model, messages, max_tokens))
+
+    start = time.perf_counter()
+    await asyncio.gather(*(worker() for _ in range(concurrency)))
+    return results, time.perf_counter() - start
+
+
+def summarize_level(
+    concurrency: int, results: list[RequestResult], wall: float, usd_per_hour: float | None
+) -> LevelResult:
+    ok = [r for r in results if r.ok]
+    out_tokens = sum(r.output_tokens for r in ok)
+    tok_s = out_tokens / wall if wall else 0.0
+    req_s = len(ok) / wall if wall else 0.0
+    tpots = [t for r in ok if (t := r.tpot) is not None]
+    level = LevelResult(
+        concurrency=concurrency,
+        requests=len(results),
+        errors=len(results) - len(ok),
+        wall_s=wall,
+        req_per_s=req_s,
+        output_tok_per_s=tok_s,
+        ttft_p50_s=statistics.median([r.ttft for r in ok]) if ok else 0.0,
+        ttft_p95_s=percentile([r.ttft for r in ok], 0.95),
+        tpot_p50_ms=1000 * statistics.median(tpots) if tpots else 0.0,
+        latency_p50_s=statistics.median([r.latency for r in ok]) if ok else 0.0,
+        latency_p95_s=percentile([r.latency for r in ok], 0.95),
+        mean_input_tokens=statistics.fmean(r.input_tokens for r in ok) if ok else 0.0,
+        mean_output_tokens=statistics.fmean(r.output_tokens for r in ok) if ok else 0.0,
+    )
+    if usd_per_hour and tok_s > 0:
+        level.usd_per_1m_output_tokens = usd_per_hour / (tok_s * 3600) * 1e6
+        level.usd_per_1k_requests = usd_per_hour / (req_s * 3600) * 1000
+    return level
+
+
+async def bench(
+    url: str,
+    model: str,
+    cases: list[EvalCase],
+    *,
+    name: str,
+    concurrency: list[int],
+    requests_per_worker: int = 4,
+    min_requests: int = 8,
+    max_tokens: int = 128,
+    usd_per_hour: float | None = None,
+    request_timeout: float = 1800,
+    log=print,
+) -> BenchResult:
+    prompts = [build_messages(c.question, c.sources) for c in cases]
+    result = BenchResult(
+        name=name, url=url, model=model, max_tokens=max_tokens, usd_per_hour=usd_per_hour
+    )
+    async with httpx.AsyncClient(base_url=url.rstrip("/"), timeout=request_timeout) as client:
+        await one_request(client, model, prompts[0], 8)  # warm-up: load, compile, caches
+        for c in concurrency:
+            n = max(min_requests, c * requests_per_worker)
+            results, wall = await run_level(client, model, prompts, c, n, max_tokens)
+            level = summarize_level(c, results, wall, usd_per_hour)
+            result.levels.append(level)
+            log(
+                f"[{name}] c={c:>3} n={n:>3} req/s={level.req_per_s:.2f} "
+                f"tok/s={level.output_tok_per_s:.1f} ttft_p50={level.ttft_p50_s:.2f}s "
+                f"tpot_p50={level.tpot_p50_ms:.0f}ms p95={level.latency_p95_s:.1f}s "
+                f"err={level.errors}"
+            )
+    return result

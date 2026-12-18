@@ -1,0 +1,13 @@
+__pycache__/
+*.py[oc]
+build/
+dist/
+*.egg-info
+.venv
+.env
+.runs/
+runs/
+merged/
+data/squad/
+.ruff_cache/
+.pytest_cache/
