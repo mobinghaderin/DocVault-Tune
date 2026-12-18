@@ -23,8 +23,11 @@ on:
         description: "SFT optimizer steps (-1 = one full epoch)"
         default: "-1"
       align_steps:
-        description: "GRPO optimizer steps (DPO runs one epoch)"
+        description: "GRPO optimizer steps"
         default: "60"
+      dpo_steps:
+        description: "DPO optimizer steps (-1 = one epoch over the preference pairs)"
+        default: "-1"
 
 env:
   BASE_MODEL: Qwen/Qwen2.5-0.5B-Instruct
@@ -92,7 +95,7 @@ jobs:
       matrix:
         include:
           - method: dpo
-            steps: "-1"
+            steps: ${{ inputs.dpo_steps }}
             args: "--data data/squad/dpo.jsonl --lr 2e-5 --beta 0.1 --grad-accum 8"
           - method: grpo
             steps: ${{ inputs.align_steps }}
