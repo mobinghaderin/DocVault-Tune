@@ -141,3 +141,31 @@ def test_dpo_and_grpo_train(tiny_model, tmp_path):
     m = json.loads((tmp_path / "grpo" / "train_metrics.json").read_text())
     assert m["optimizer_steps"] == 1 and any("reward" in c for c in m["curve"])
     assert (tmp_path / "grpo" / "adapter" / "adapter_model.safetensors").exists()
+
+
+def test_time_budget_stops_training_cleanly(tiny_model, tmp_path):
+    write_jsonl(tmp_path / "dpo.jsonl", _prefs())
+    args = [
+        "align",
+        "--method",
+        "dpo",
+        "--model",
+        tiny_model,
+        "--data",
+        str(tmp_path / "dpo.jsonl"),
+    ]
+    args += ["--out", str(tmp_path / "dpo"), "--max-steps", "5", "--grad-accum", "1"]
+    args += ["--r", "4", "--alpha", "8", "--dtype", "fp32", "--max-minutes", "0"]
+    main(args)
+    m = json.loads((tmp_path / "dpo" / "train_metrics.json").read_text())
+    # A zero budget is spent after the first step; the adapter is still saved.
+    assert m["optimizer_steps"] == 1 and m["planned_steps"] == 5
+    assert (tmp_path / "dpo" / "adapter" / "adapter_config.json").exists()
+    assert "1 of 5 (time budget)" in "\n".join(_align_lines(tmp_path))
+
+
+def _align_lines(tmp_path):
+    from docvault_tune.report import _align_table
+
+    m = json.loads((tmp_path / "dpo" / "train_metrics.json").read_text())
+    return _align_table({"dpo": m})

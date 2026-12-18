@@ -105,8 +105,12 @@ def _align_table(align: dict[str, Any]) -> list[str]:
             if m["method"] == "dpo"
             else (f"{m['examples']} prompts x {m['config']['num_generations']} samples")
         )
+        steps = str(m["optimizer_steps"])
+        planned = m.get("planned_steps")
+        if planned and planned > m["optimizer_steps"]:
+            steps += f" of {planned} (time budget)"
         lines.append(
-            f"| {name.upper()} (TRL) | {data} | {m['optimizer_steps']} "
+            f"| {name.upper()} (TRL) | {data} | {steps} "
             f"| {m['train_seconds'] / 60:.0f} min | {sig} |"
         )
     return lines

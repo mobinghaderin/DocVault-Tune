@@ -113,6 +113,7 @@ def _align(a: argparse.Namespace) -> None:
         logging_steps=a.logging_steps,
         dtype=a.dtype,
         seed=a.seed,
+        max_minutes=a.max_minutes,
     )
     m = run(cfg)
     print(json.dumps({k: v for k, v in m.items() if k not in ("curve", "config")}, indent=2))
@@ -395,6 +396,7 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--logging-steps", type=int, default=5)
     s.add_argument("--dtype", default="auto")
     s.add_argument("--seed", type=int, default=0)
+    s.add_argument("--max-minutes", type=float, help="stop cleanly after this much training")
     s.set_defaults(fn=_align)
 
     s = sub.add_parser("merge", help="merge a LoRA adapter into its base model")

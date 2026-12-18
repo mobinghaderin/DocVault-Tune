@@ -57,6 +57,7 @@ class AlignConfig:
     logging_steps: int = 5
     dtype: str = "auto"
     seed: int = 0
+    max_minutes: float | None = None  # stop cleanly after this much training time
     target_modules: list[str] = field(default_factory=lambda: list(LORA_TARGETS))
 
 
@@ -129,7 +130,35 @@ def _common(cfg: AlignConfig, out: Path) -> dict[str, Any]:
         "disable_tqdm": True,
         "lr_scheduler_type": "cosine",
         "warmup_steps": 0.05,
+        # TRL defaults to gradient checkpointing, which also turns off the KV cache
+        # during GRPO rollouts: every sampled token re-runs the whole prompt. A 0.5B
+        # model fits in memory without it, and rollouts get several times faster.
+        "gradient_checkpointing": False,
     }
+
+
+def _budget_callback(max_minutes: float | None):
+    """Print one line per optimizer step and stop cleanly once the time budget is spent."""
+    from transformers import TrainerCallback
+
+    class Budget(TrainerCallback):
+        def on_train_begin(self, args, state, control, **kwargs):
+            self.start = self.last = time.perf_counter()
+
+        def on_step_end(self, args, state, control, **kwargs):
+            now = time.perf_counter()
+            print(
+                f"step {state.global_step}/{state.max_steps} "
+                f"{now - self.last:.1f}s (elapsed {(now - self.start) / 60:.1f} min)",
+                flush=True,
+            )
+            self.last = now
+            if max_minutes is not None and now - self.start > max_minutes * 60:
+                print(f"time budget of {max_minutes} min reached, stopping", flush=True)
+                control.should_training_stop = True
+            return control
+
+    return Budget()
 
 
 def run(cfg: AlignConfig) -> dict[str, Any]:
@@ -178,6 +207,7 @@ def run(cfg: AlignConfig) -> dict[str, Any]:
     else:
         raise ValueError(f"unknown method {cfg.method!r}")
 
+    trainer.add_callback(_budget_callback(cfg.max_minutes))
     start = time.perf_counter()
     result = trainer.train()
     seconds = time.perf_counter() - start
@@ -207,6 +237,8 @@ def run(cfg: AlignConfig) -> dict[str, Any]:
         "cpu": cpu_model(),
         "examples": len(rows),
         "optimizer_steps": trainer.state.global_step,
+        "planned_steps": trainer.state.max_steps,
+        "seconds_per_step": seconds / max(trainer.state.global_step, 1),
         "train_seconds": seconds,
         "final_loss": result.training_loss,
         "curve": curve,

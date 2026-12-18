@@ -28,6 +28,9 @@ on:
       dpo_steps:
         description: "DPO optimizer steps (-1 = one epoch over the preference pairs)"
         default: "-1"
+      align_minutes:
+        description: "Time budget for each of DPO and GRPO; training stops cleanly when spent"
+        default: "150"
 
 env:
   BASE_MODEL: Qwen/Qwen2.5-0.5B-Instruct
@@ -35,6 +38,7 @@ env:
   # AWS c7i.xlarge (4 vCPU) on-demand, us-east-1: the price used for $ per token.
   USD_PER_HOUR: "0.1785"
   HF_HUB_DISABLE_PROGRESS_BARS: "1"
+  PYTHONUNBUFFERED: "1"
 
 jobs:
   prepare:
@@ -118,7 +122,8 @@ jobs:
         run: >
           uv run docvault-tune align --method ${{ matrix.method }} --model sft
           --out runs/align/${{ matrix.method }}
-          --max-steps ${{ matrix.steps }} ${{ matrix.args }}
+          --max-steps ${{ matrix.steps }} --max-minutes ${{ inputs.align_minutes }}
+          ${{ matrix.args }}
       - name: Merge and eval
         run: |
           uv run docvault-tune merge --model sft --dtype auto \
